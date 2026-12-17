@@ -17,7 +17,9 @@ limitations under the License.
 package residency
 
 import (
+	"math/rand/v2"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 )
@@ -384,5 +386,80 @@ func TestPendingStillBlocked(t *testing.T) {
 	p.Routed("b")
 	if got, want := p.Admit("b"), (Admission{Tier: Absent, Pending: true, Blocked: true}); got != want {
 		t.Fatalf("Admit(b) = %+v, want %+v", got, want)
+	}
+}
+
+// sortedFromScratch is the order computed from the entries alone.
+func sortedFromScratch(p *Pod) []string {
+	names := make([]string, 0, len(p.entries))
+	for a := range p.entries {
+		names = append(names, a)
+	}
+	sort.Slice(names, func(i, j int) bool { return p.before(names[i], names[j]) })
+	return names
+}
+
+// The order Pod keeps must equal a fresh sort after any sequence of calls, no
+// idle adapter may stay past the CPU size, and the slice Order returns must not
+// alias it.
+func TestOrderMatchesFreshSortAfterRandomCalls(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 4))
+	adapters := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	for run := range 25 {
+		gpu := 1 + rng.IntN(3)
+		cpu := max(rng.IntN(6), gpu)
+		p := NewPod(gpu, cpu)
+		started := map[string]int{}
+		for step := range 40 {
+			a := adapters[rng.IntN(len(adapters))]
+			s := rng.IntN(20) // repeated and backwards times
+			switch rng.IntN(7) {
+			case 0:
+				p.Routed(a)
+			case 1, 2:
+				p.Started(a, at(s))
+				started[a]++
+			case 3:
+				ok := started[a] > 0
+				if ok {
+					started[a]--
+				}
+				p.Finished(a, at(s), ok)
+			case 4:
+				p.Finished(a, at(s), true) // unmatched finishes too
+			case 5:
+				g, c := rng.IntN(4), rng.IntN(7)
+				p.SetCapacity(g, c)
+				gpu = max(g, 1)
+				cpu = max(c, gpu)
+			case 6:
+				p.ObserveActive(adapters[:rng.IntN(len(adapters))])
+			}
+			want := sortedFromScratch(p)
+			got := p.Order()
+			if !reflect.DeepEqual(got, want) && len(got)+len(want) > 0 {
+				t.Fatalf("run %d step %d: Order() = %v, fresh sort = %v", run, step, got, want)
+			}
+			if p.gpu != gpu || p.cpu != cpu {
+				t.Fatalf("run %d step %d: capacity %d/%d, want %d/%d", run, step, p.gpu, p.cpu, gpu, cpu)
+			}
+			for i, x := range want {
+				if i >= cpu && !p.executing(x) {
+					t.Fatalf("run %d step %d: idle %q kept at rank %d past cpu %d", run, step, x, i, cpu)
+				}
+			}
+			before := make([]Admission, len(adapters))
+			for i, x := range adapters {
+				before[i] = p.Admit(x)
+			}
+			if len(got) > 0 {
+				got[0], got[len(got)-1] = "zz", "zz"
+			}
+			for i, x := range adapters {
+				if p.Admit(x) != before[i] {
+					t.Fatalf("run %d step %d: editing Order()'s result changed Admit(%q)", run, step, x)
+				}
+			}
+		}
 	}
 }

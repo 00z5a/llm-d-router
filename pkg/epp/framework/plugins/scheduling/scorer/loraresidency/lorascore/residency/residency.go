@@ -34,6 +34,7 @@ limitations under the License.
 package residency
 
 import (
+	"slices"
 	"sort"
 	"time"
 )
@@ -95,6 +96,9 @@ type Pod struct {
 	// active is the latest running-or-queued snapshot (llm-d ActiveModels):
 	// it protects GPU adapters from eviction but is not evidence of execution.
 	active map[string]bool
+	// order holds the tracked adapters, most recent first. Every change to
+	// entries or to the running counts ends in prune, which rebuilds it.
+	order []string
 }
 
 // NewPod returns an empty estimate with the given GPU slots (max_loras) and CPU
@@ -112,8 +116,12 @@ func NewPod(gpuSlots, cpuSlots int) *Pod {
 
 // SetCapacity changes the tier sizes, forgetting idle adapters that no longer fit.
 func (p *Pod) SetCapacity(gpuSlots, cpuSlots int) {
-	p.gpu = max(gpuSlots, 1)
-	p.cpu = max(cpuSlots, p.gpu)
+	gpu := max(gpuSlots, 1)
+	cpu := max(cpuSlots, gpu)
+	if gpu == p.gpu && cpu == p.cpu {
+		return
+	}
+	p.gpu, p.cpu = gpu, cpu
 	p.prune()
 }
 
@@ -159,12 +167,7 @@ func (p *Pod) ObserveActive(adapters []string) {
 
 // Order returns the tracked adapters, most recent first.
 func (p *Pod) Order() []string {
-	names := make([]string, 0, len(p.entries))
-	for a := range p.entries {
-		names = append(names, a)
-	}
-	sort.Slice(names, func(i, j int) bool { return p.before(names[i], names[j]) })
-	return names
+	return slices.Clone(p.order)
 }
 
 func (p *Pod) tierIn(order []string, adapter string) Tier {
@@ -187,7 +190,7 @@ func (p *Pod) tierIn(order []string, adapter string) Tier {
 // its oldest entry if full (which also frees that entry's GPU slot), and is
 // then activated, evicting the oldest GPU adapter if no slot is free.
 func (p *Pod) Admit(adapter string) Admission {
-	order := p.Order()
+	order := p.order
 	a := Admission{Tier: p.tierIn(order, adapter)}
 	if a.Tier == GPU {
 		return a
@@ -268,12 +271,24 @@ func (p *Pod) before(a, b string) bool {
 	return a < b
 }
 
-// prune forgets idle adapters ranked past the CPU cache. Executing adapters are
-// kept even past it, since their requests have not finished.
+// prune forgets idle adapters ranked past the CPU cache and rebuilds the order.
+// Executing adapters are kept even past it, since their requests have not
+// finished. Dropping adapters leaves the others in order, since before is a
+// total order.
 func (p *Pod) prune() {
-	for i, a := range p.Order() {
+	order := p.order[:0]
+	for a := range p.entries {
+		order = append(order, a)
+	}
+	sort.Slice(order, func(i, j int) bool { return p.before(order[i], order[j]) })
+	kept := order[:0]
+	for i, a := range order {
 		if i >= p.cpu && !p.executing(a) {
 			delete(p.entries, a)
+			continue
 		}
+		kept = append(kept, a)
 	}
+	clear(order[len(kept):])
+	p.order = kept
 }
