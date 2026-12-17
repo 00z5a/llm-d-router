@@ -221,13 +221,19 @@ func (s *NoHitLRU) getLRUPositions() map[string]int {
 	return lruPosition
 }
 
+// usedEndpoint is an endpoint that has received cold requests, with its LRU position.
+type usedEndpoint struct {
+	endpoint    scheduling.Endpoint
+	lruPosition int
+}
+
 // partitionPodsByUsage separates endpoints into those that have received cold requests
 // (usedPods) and those that have never received cold requests (neverUsedPods).
-func (s *NoHitLRU) partitionPodsByUsage(endpoints []scheduling.Endpoint, lruPosition map[string]int) (usedEndpoints, neverUsedEndpoints []scheduling.Endpoint) {
+func (s *NoHitLRU) partitionPodsByUsage(endpoints []scheduling.Endpoint, lruPosition map[string]int) (usedEndpoints []usedEndpoint, neverUsedEndpoints []scheduling.Endpoint) {
 	for _, endpoint := range endpoints {
 		endpointName := endpoint.GetMetadata().ID.String()
-		if _, exists := lruPosition[endpointName]; exists {
-			usedEndpoints = append(usedEndpoints, endpoint)
+		if position, exists := lruPosition[endpointName]; exists {
+			usedEndpoints = append(usedEndpoints, usedEndpoint{endpoint: endpoint, lruPosition: position})
 		} else {
 			neverUsedEndpoints = append(neverUsedEndpoints, endpoint)
 		}
@@ -251,22 +257,22 @@ func (s *NoHitLRU) scoreNeverUsedPods(scoredPods map[scheduling.Endpoint]float64
 
 // scoreUsedPods assigns scores to endpoints based on their relative LRU order among usedPods.
 // Pods that were least recently used for cold requests receive higher scores.
-func (s *NoHitLRU) scoreUsedPods(scoredEndpoints map[scheduling.Endpoint]float64, usedPods []scheduling.Endpoint, lruPosition map[string]int, neverUsedCount, totalEndpoints int) {
+func (s *NoHitLRU) scoreUsedPods(scoredEndpoints map[scheduling.Endpoint]float64, usedPods []usedEndpoint, neverUsedCount, totalEndpoints int) {
 	// Avoid possibility of dividing by zero.
 	if totalEndpoints <= 1 {
 		return
 	}
 	// The LRU also holds endpoints that are not candidates here (other
 	// profiles, filtered or removed pods), so rank by order among usedPods.
-	slices.SortFunc(usedPods, func(a, b scheduling.Endpoint) int {
-		return cmp.Compare(lruPosition[a.GetMetadata().ID.String()], lruPosition[b.GetMetadata().ID.String()])
+	slices.SortFunc(usedPods, func(a, b usedEndpoint) int {
+		return cmp.Compare(a.lruPosition, b.lruPosition)
 	})
-	for i, endpoint := range usedPods {
+	for i, used := range usedPods {
 		// LRU keys are oldest to newest so rank 0 = oldest
 		// The never used endpoint count is added to the rank so that
 		// a never-used endpoint will always have the highest score.
 		rank := neverUsedCount + i
-		scoredEndpoints[endpoint] = 1.0 - float64(rank)/float64(totalEndpoints-1)
+		scoredEndpoints[used.endpoint] = 1.0 - float64(rank)/float64(totalEndpoints-1)
 	}
 }
 
@@ -287,7 +293,7 @@ func (s *NoHitLRU) scoreColdRequestByLRU(endpoints []scheduling.Endpoint) map[sc
 	usedEndpoints, neverUsedEndpoints := s.partitionPodsByUsage(endpoints, lruPosition)
 
 	s.scoreNeverUsedPods(scoredEndpoints, neverUsedEndpoints, totalEndpoints)
-	s.scoreUsedPods(scoredEndpoints, usedEndpoints, lruPosition, len(neverUsedEndpoints), totalEndpoints)
+	s.scoreUsedPods(scoredEndpoints, usedEndpoints, len(neverUsedEndpoints), totalEndpoints)
 
 	return scoredEndpoints
 }
